@@ -3,13 +3,14 @@
 @@ -1,1 +1,1 @@
 -#compdef pacman pacman.static=pacman pacman-conf pacman-key makepkg
 +#compdef pakku
-@@ -139,2 +139,8 @@
+@@ -139,2 +139,9 @@
  	'--print-format[Specify how the targets should be printed]'
 +	{-n,--build}'[Build targets from source]'
 +	'--devel[Check development packages for upstream changes]'
 +	'--nodevel[Disable development package checks for this run]'
 +	'--keyserver[Keyserver to receive keys from]'
 +	'--noaur[Disable all AUR operations]'
++	'--rebuild[Rebuild AUR packages from source]'
 +	{-z,--source}'[Retrieve PKGBUILD source]'
  )
 @@ -310,1 +314,6 @@
