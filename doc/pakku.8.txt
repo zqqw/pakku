@@ -78,6 +78,16 @@ Sync Options (apply to '-S')[[SO]]
 	Disable AUR support. This option is assumed with a non-standard root
 	path or when privileges cannot be dropped from root.
 
+*AUR provider selection*::
+	When an explicit AUR target or a missing AUR dependency has no package
+	under that exact name, pakku searches the AUR for providers. A single
+	provider is used without asking. Several providers are listed in a
+	numbered menu and one question is asked; +--noconfirm+ takes the first
+	alphabetical provider, while +-Syu+ skips the menu. Repository provider
+	prompts are left to pacman.
+	A version-constrained explicit target is not rewritten to a provider; it
+	keeps the existing not-found result.
+
 *-z, \--source*::
 	Retrieve PKGBUILD source. Version can be specified as with -n above.
 	You can specify destination directory after package name: +

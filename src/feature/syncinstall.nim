@@ -100,6 +100,12 @@ type
     emSilent
     emRedirect
 
+  ProviderState = ref object
+    ## Per-run cache: one provider lookup per missing name, plus the aliases
+    ## chosen for explicit AUR targets.
+    choices: Table[string, Option[string]]
+    aliases: Table[PackageReference, string]
+
   AurFetchRes = object ## Result of fetching AUR package infos
     ## (clone or RPC-only depending on printMode).
     pkgInfos: seq[PackageInfo]
@@ -410,6 +416,99 @@ proc rpcNames(rpcs: openArray[RpcPackageInfo]): seq[string] =
   for r in rpcs:
     result.add r.name
 
+
+func usablePkgInfoByName(config: Config;
+    pkgInfos: openArray[PackageInfo]): Table[string, PackageInfo] =
+  ## Indexes fetched AUR packages by name, dropping ignored ones.
+  for i in pkgInfos:
+    if not config.ignored(i.rpc.name, i.groups):
+      result[i.rpc.name] = i
+
+func newProviderState(): ProviderState =
+  ProviderState(choices: initTable[string, Option[string]](),
+    aliases: initTable[PackageReference, string]())
+
+func satisfiesReference(reference: PackageReference; pkgInfo: PackageInfo;
+    checkVersions: bool): bool =
+  ## True when an AUR package name or one of its provides entries satisfies
+  ## the original reference, including any version constraint.
+  if reference.isProvidedBy(pkgInfo.rpc.toPackageReference, checkVersions):
+    return true
+  pkgInfo.provides.anyIt(reference.isProvidedBy(it, checkVersions))
+
+func parseProviderIndex(input: string; count: int): Option[int] =
+  ## Parses a one-based menu answer; anything outside the menu cancels.
+  let answer = input.strip
+  if answer.len == 0: return none(int)
+  let number = try:
+    parseInt(answer)
+  except ValueError:
+    return none(int)
+  if number >= 1 and number <= count: some(number - 1) else: none(int)
+
+func pickProvider(candidates: openArray[string]; input: string;
+    noconfirm, sysupgrade: bool): Option[string] =
+  ## Pure part of provider selection: --noconfirm takes the first sorted
+  ## candidate, sysupgrade skips an ambiguous menu, invalid input cancels.
+  assert candidates.len > 0, "pickProvider requires candidates"
+  if noconfirm or candidates.len == 1:
+    return some(candidates[0])
+  if sysupgrade:
+    return none(string)
+  for index in parseProviderIndex(input, candidates.len):
+    return some(candidates[index])
+  none(string)
+
+proc printProviderMenu(config: Config; name: string; candidates: openArray[string]) =
+  printColon(config.color,
+    trp("There are $# providers available for $#:") % [$candidates.len, name])
+  echo()
+  let width = max(($candidates.len).len, 2)
+  for index, candidate in candidates:
+    echo(align($(index + 1), width), ") ", config.aurRepo, "/", candidate)
+  echo()
+
+proc selectAurProvider(config: Config; providers: ProviderState; name: string;
+    noconfirm, sysupgrade: bool): Option[string] =
+  ## Searches AUR providers once per name and caches the answer, including a
+  ## cancellation, so repeated unresolved references do not re-run the RPC.
+  if providers.choices.hasKey(name):
+    return providers.choices[name]
+
+  let (candidates, error) = getAurProviderNames(name,
+    config.common.downloadTimeout, config.color)
+  for e in error: printError(config.color, e)
+
+  let chosen = block:
+    if candidates.len == 0:
+      none(string)
+    else:
+      let interactive = candidates.len > 1 and not noconfirm and not sysupgrade
+      if interactive: printProviderMenu(config, name, candidates)
+      let input = if interactive:
+          printColonUserInput(config.color,
+            tr"Enter provider number (empty to cancel)" & ":", false, "1", "")
+        else:
+          ""
+      pickProvider(candidates, input, noconfirm, sysupgrade)
+  providers.choices[name] = chosen
+  chosen
+
+func canFallbackToAurProvider(target: SyncPackageTarget; aurRepo: string): bool =
+  ## Constrained explicit targets are never rewritten: their requested
+  ## version must not be replaced by an arbitrary provider's version.
+  target.isAurTargetSync(aurRepo) and target.target.reference.constraint.isNone
+
+func aliasSatisfyResults(providers: ProviderState;
+    pkgInfos: seq[PackageInfo]): Table[PackageReference, SatisfyResult] =
+  ## Maps original virtual references back to the chosen provider's package
+  ## info, so dependency resolution keeps working with the original name.
+  let byName = pkgInfos.mapIt((it.rpc.name, it)).toTable
+  for reference, provider in providers.aliases.pairs:
+    for pkgInfo in byName.opt(provider):
+      result[reference] = SatisfyResult(installed: false, name: provider,
+        buildPkgInfo: some(pkgInfo))
+
 proc fetchAurInfos(config: Config; names: seq[string];
     printMode: bool; update: (int, int) -> void): AurFetchRes =
   ## Fetches AUR package infos, branching on printMode:
@@ -438,10 +537,11 @@ proc fetchAurInfos(config: Config; names: seq[string];
       errors: errors.deduplicate)
 
 proc findDependencies(config: Config; handle: ptr AlpmHandle; dbs: seq[ptr AlpmDatabase];
-    satisfied: Table[PackageReference, SatisfyResult]; unsatisfied: seq[PackageReference];
-    totalAurFail: seq[PackageReference]; additionalPkgInfos: seq[PackageInfo];
-    paths: seq[string]; nodepsCount: int; assumeInstalled: seq[PackageReference];
-    printMode, noaur: bool):
+    providers: ProviderState; satisfied: Table[PackageReference, SatisfyResult];
+    unsatisfied: seq[PackageReference]; totalAurFail: seq[PackageReference];
+    additionalPkgInfos: seq[PackageInfo]; paths: seq[string]; nodepsCount: int;
+    assumeInstalled: seq[PackageReference]; printMode, noaur, noconfirm,
+    sysupgrade: bool):
     (Table[PackageReference, SatisfyResult], seq[PackageReference], seq[string]) =
   var currentSatisfied = satisfied
   var currentUnsatisfied = unsatisfied
@@ -475,21 +575,42 @@ proc findDependencies(config: Config; handle: ptr AlpmHandle; dbs: seq[ptr AlpmD
             let fetched = fetchAurInfos(config, aurCheck.mapIt(it.name), printMode, cloneUpdate)
             for e in fetched.errors: printError(config.color, e)
 
-            let nameTable = block:
-              var table = initTable[string, PackageInfo]()
-              for i in fetched.pkgInfos:
-                if not config.ignored(i.rpc.name, i.groups):
-                  table[i.rpc.name] = i
-              table
+            let nameTable = usablePkgInfoByName(config, fetched.pkgInfos)
+
+            var providerTargets: seq[tuple[reference: PackageReference, provider: string]]
             for r in aurCheck:
-              if r.name in nameTable:
+              let pkgInfo = nameTable.opt(r.name)
+              if pkgInfo.isSome and satisfiesReference(r, pkgInfo.unsafeGet, nodepsCount == 0):
                 resolved.add ResolvedReference(reference: r,
                   result: SatisfyResult(installed: false, name: r.name,
-                    buildPkgInfo: some(nameTable[r.name])))
+                    buildPkgInfo: pkgInfo))
               else:
-                failed.add r
+                let provider = selectAurProvider(config, providers, r.name,
+                  noconfirm or printMode, sysupgrade)
+                if provider.isSome:
+                  providerTargets.add (reference: r, provider: provider.unsafeGet)
+                else:
+                  failed.add r
+
             fetchedPaths = fetched.paths
             fetchedAdditional = fetched.additionalPkgInfos
+
+            if providerTargets.len > 0:
+              let providerFetch = fetchAurInfos(config,
+                providerTargets.mapIt(it.provider), printMode, cloneUpdate)
+              for e in providerFetch.errors: printError(config.color, e)
+              let providerTable = usablePkgInfoByName(config, providerFetch.pkgInfos)
+              for target in providerTargets:
+                let pkgInfo = providerTable.opt(target.provider)
+                if pkgInfo.isSome and satisfiesReference(target.reference,
+                    pkgInfo.unsafeGet, nodepsCount == 0):
+                  resolved.add ResolvedReference(reference: target.reference,
+                    result: SatisfyResult(installed: false, name: target.provider,
+                      buildPkgInfo: pkgInfo))
+                else:
+                  failed.add target.reference
+              fetchedPaths.add providerFetch.paths
+              fetchedAdditional.add providerFetch.additionalPkgInfos
       else:
         failed = aurCheck
       (resolved, failed, fetchedPaths, fetchedAdditional)
@@ -517,19 +638,23 @@ proc findDependencies(config: Config; handle: ptr AlpmHandle; dbs: seq[ptr AlpmD
     currentUnsatisfied = (newUnsatisfied & currentAurFail).deduplicate
 
 proc findDependencies(config: Config; handle: ptr AlpmHandle;
-    dbs: seq[ptr AlpmDatabase]; pkgInfos: seq[PackageInfo];
-    additionalPkgInfos: seq[PackageInfo]; nodepsCount: int;
-    assumeInstalled: seq[PackageReference]; printMode, noaur: bool):
+    dbs: seq[ptr AlpmDatabase]; providers: ProviderState;
+    pkgInfos: seq[PackageInfo]; additionalPkgInfos: seq[PackageInfo];
+    nodepsCount: int; assumeInstalled: seq[PackageReference];
+    printMode, noaur, noconfirm, sysupgrade: bool):
     (Table[PackageReference, SatisfyResult], seq[PackageReference], seq[string]) =
-  let satisfied = pkgInfos.mapIt(((it.rpc.name, none(string), none(VersionConstraint)),
+  var satisfied = pkgInfos.mapIt(((it.rpc.name, none(string), none(VersionConstraint)),
     SatisfyResult(installed: false, name: it.rpc.name, buildPkgInfo: some(it)))).toTable
+  for reference, satres in aliasSatisfyResults(providers, pkgInfos).pairs:
+    satisfied[reference] = satres
   let unsatisfied = deduplicate:
     collect(newSeq):
       for i in pkgInfos:
         for x in i.allDepends:
           x
-  findDependencies(config, handle, dbs, satisfied, unsatisfied, @[],
-    additionalPkgInfos, @[], nodepsCount, assumeInstalled, printMode, noaur)
+  findDependencies(config, handle, dbs, providers, satisfied, unsatisfied, @[],
+    additionalPkgInfos, @[], nodepsCount, assumeInstalled, printMode, noaur,
+    noconfirm, sysupgrade)
 
 proc clearWorktrees(config: Config; paths: openArray[string]; spec: CleanupSpec) =
   ## Removes per-base git clone working trees according to spec.
@@ -1546,15 +1671,16 @@ proc deduplicatePkgInfos(pkgInfos: seq[PackageInfo];
 
 
 proc resolveDependencies(config: Config; pkgInfos: seq[PackageInfo];
-    additionalPkgInfos: seq[PackageInfo]; printMode: bool;
-    nodepsCount: int; assumeInstalled: seq[PackageReference]; noaur: bool):
+    additionalPkgInfos: seq[PackageInfo]; providers: ProviderState; printMode: bool;
+    nodepsCount: int; assumeInstalled: seq[PackageReference]; noaur: bool;
+    noconfirm, sysupgrade: bool):
     (bool, Table[PackageReference, SatisfyResult],
      seq[string], seq[seq[seq[PackageInfo]]], seq[string]) =
   if pkgInfos.len > 0 and not printMode:
     echo(trp("resolving dependencies...\n"))
   let (satisfied, unsatisfied, paths) = withAlpmConfig(config, true, handle, dbs, errors):
-    findDependencies(config, handle, dbs, pkgInfos, additionalPkgInfos,
-      nodepsCount, assumeInstalled, printMode, noaur)
+    findDependencies(config, handle, dbs, providers, pkgInfos, additionalPkgInfos,
+      nodepsCount, assumeInstalled, printMode, noaur, noconfirm, sysupgrade)
 
   let (fullPkgInfos, additionalPacmanTargets) = block:
     var buildAndAurNamesSet = initHashSet[string]()
@@ -2334,7 +2460,7 @@ func assumeInstalled(args: openArray[Argument]): seq[PackageReference] =
         result.add packRef
 
 
-proc handleInstall(args: seq[Argument]; config: Config;
+proc handleInstall(args: seq[Argument]; config: Config; providers: ProviderState;
     syncTargets: seq[SyncPackageTarget]; fullTargets: seq[FullPackageTarget];
     upgradeCount, nodepsCount: int; wrapUpgrade, noconfirm, needed, build,
     noaur, checkDevel, rebuild: bool): int =
@@ -2366,8 +2492,8 @@ proc handleInstall(args: seq[Argument]; config: Config;
   let skipDeps = assumeInst.len > 0 or nodepsCount > 0
 
   let (_, satisfied, additionalPacmanTargets, basePackages, dependencyPaths) =
-    resolveDependencies(config, resolved.pkgInfos, resolved.additionalPkgInfos, false,
-      nodepsCount, assumeInst, noaur)
+    resolveDependencies(config, resolved.pkgInfos, resolved.additionalPkgInfos, providers,
+      false, nodepsCount, assumeInst, noaur, noconfirm, upgradeCount > 0)
 
   let paths = resolved.paths & dependencyPaths
 
@@ -2506,7 +2632,7 @@ proc handleInstall(args: seq[Argument]; config: Config;
   let removeCode = removeBuildDependencies(config, commonArgs, unrequired, unrequiredOptional)
   if removeCode != 0: removeCode else: code
 
-proc handlePrint(args: seq[Argument]; config: Config;
+proc handlePrint(args: seq[Argument]; config: Config; providers: ProviderState;
     syncTargets: seq[SyncPackageTarget]; fullTargets: seq[FullPackageTarget];
     upgradeCount, nodepsCount: int; needed, build, noaur: bool;
     printFormat: string): int =
@@ -2520,8 +2646,8 @@ proc handlePrint(args: seq[Argument]; config: Config;
     return resolved.code
 
   let (resolveSuccess, _, additionalPacmanTargets, basePackages, _) =
-    resolveDependencies(config, resolved.pkgInfos, resolved.additionalPkgInfos, true,
-      nodepsCount, args.assumeInstalled, noaur)
+    resolveDependencies(config, resolved.pkgInfos, resolved.additionalPkgInfos, providers,
+      true, nodepsCount, args.assumeInstalled, noaur, true, false)
 
   let code =
     if directPacmanTargets.len > 0 or additionalPacmanTargets.len > 0 or upgradeCount > 0:
@@ -2550,29 +2676,54 @@ proc handlePrint(args: seq[Argument]; config: Config;
   0
 
 proc resolveAurTargets(config: Config; targets: seq[PackageTarget];
-    printMode, noaur, build: bool):
-    (int, seq[SyncPackageTarget], seq[FullPackageTarget]) =
-  let (syncTargets, checkAurTargetNames) = withAlpmConfig(config, true, handle, dbs, errors):
+    providers: ProviderState; printMode, noaur, build, noconfirm,
+    sysupgrade: bool): (int, seq[SyncPackageTarget], seq[FullPackageTarget]) =
+  var (syncTargets, checkAurTargetNames) = withAlpmConfig(config, true, handle, dbs, errors):
     for e in errors: printError(config.color, e)
     findSyncTargets(handle, dbs, targets, config.aurRepo, not build, not build, true)
 
-  let rpcInfos =
-    if not noaur and checkAurTargetNames.len > 0:
-      if not printMode:
-        printColon(config.color, tr"Resolving build targets...")
-        echo(tr"checking AUR database for targets...")
-      let (infos, rerrors) = getRpcPackageInfos(checkAurTargetNames,
+  var rpcInfos: seq[RpcPackageInfo] = @[]
+  if not noaur and checkAurTargetNames.len > 0:
+    if not printMode:
+      printColon(config.color, tr"Resolving build targets...")
+      echo(tr"checking AUR database for targets...")
+    let (infos, rerrors) = getRpcPackageInfos(checkAurTargetNames,
+      config.aurRepo, config.common.downloadTimeout, config.color)
+    for e in rerrors: printError(config.color, e)
+    rpcInfos = infos
+
+  var notFound = filterNotFoundSyncTargets(syncTargets, rpcInfos,
+    initTable[string, PackageReference](), config.aurRepo)
+  if notFound.len > 0 and not noaur:
+    var chosen: seq[tuple[reference: PackageReference, provider: string]]
+    for target in notFound:
+      if not canFallbackToAurProvider(target, config.aurRepo): continue
+      let provider = selectAurProvider(config, providers,
+        target.target.reference.name, noconfirm or printMode, sysupgrade)
+      if provider.isSome:
+        chosen.add (reference: target.target.reference, provider: provider.unsafeGet)
+
+    if chosen.len > 0:
+      let providerNames = chosen.mapIt(it.provider).deduplicate
+      let (providerInfos, rerrors) = getRpcPackageInfos(providerNames,
         config.aurRepo, config.common.downloadTimeout, config.color)
       for e in rerrors: printError(config.color, e)
-      infos
-    else:
-      @[]
+      rpcInfos.add providerInfos
+      let fetchedNames = providerInfos.mapIt(it.name).toHashSet
+      for (reference, provider) in chosen:
+        if provider notin fetchedNames: continue
+        providers.aliases[reference] = provider
+        for i in 0 ..< syncTargets.len:
+          if syncTargets[i].target.reference == reference and
+              syncTargets[i].foundInfos.len == 0:
+            syncTargets[i].target.reference = (provider,
+              reference.description, none(VersionConstraint))
 
-  let rpcNotFoundTargets = filterNotFoundSyncTargets(syncTargets,
-    rpcInfos, initTable[string, PackageReference](), config.aurRepo)
+    notFound = filterNotFoundSyncTargets(syncTargets, rpcInfos,
+      initTable[string, PackageReference](), config.aurRepo)
 
-  if rpcNotFoundTargets.len > 0:
-    printSyncNotFound(config, rpcNotFoundTargets)
+  if notFound.len > 0:
+    printSyncNotFound(config, notFound)
     (1, syncTargets, newSeq[FullPackageTarget]())
   else:
     let fullTargets = mapAurTargets(syncTargets, rpcInfos, config.aurRepo)
@@ -2610,9 +2761,10 @@ proc handleSyncInstall*(args: seq[Argument]; config: Config): int =
     if args.check(%%%"nodevel"): false
     else: config.checkDevel or args.check(%%%"devel")
 
+  let providers = newProviderState()
   withAur():
     let (code, syncTargets, fullTargets) = resolveAurTargets(config, targets,
-      printFormat.isSome, noaur, build)
+      providers, printFormat.isSome, noaur, build, noconfirm, upgradeCount > 0)
 
     let pacmanArgs = callArgs.filterExtensions(true, true,
       commonOptions, transactionOptions, upgradeOptions, syncOptions)
@@ -2621,9 +2773,9 @@ proc handleSyncInstall*(args: seq[Argument]; config: Config): int =
       return code
 
     if printFormat.isSome:
-      handlePrint(pacmanArgs, config, syncTargets, fullTargets,
+      handlePrint(pacmanArgs, config, providers, syncTargets, fullTargets,
         upgradeCount, nodepsCount, needed, build, noaur, printFormat.unsafeGet)
     else:
-      handleInstall(pacmanArgs, config, syncTargets, fullTargets,
+      handleInstall(pacmanArgs, config, providers, syncTargets, fullTargets,
         upgradeCount, nodepsCount, wrapUpgrade, noconfirm, needed, build, noaur,
         checkDevel, rebuild)

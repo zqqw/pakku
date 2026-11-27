@@ -1,5 +1,6 @@
 import
   std/[
+    algorithm,
     json,
     options,
     os,
@@ -46,9 +47,59 @@ proc parseRpcPackageInfo(obj: JsonNode, repo: string): Option[RpcPackageInfo] =
   else:
     none(RpcPackageInfo)
 
+proc aurProvidersUrl*(name: string; escape: proc (s: string): string): string =
+  ## Builds the AUR RPC provider-search URL. Escaping is injected so the URL
+  ## shape can be checked without a curl handle or a network call.
+  aurUrl & "rpc/?v=5&type=search&by=provides&arg=" & escape(name)
+
+proc parseAurProviderNames*(response: string): seq[string] =
+  ## Returns distinct provider names, sorted so menus and --noconfirm picks
+  ## do not depend on server result order.
+  let doc = try:
+    parseJson(response)
+  except JsonParsingError:
+    return @[]
+
+  if doc.kind != JObject or not doc.hasKey("results") or
+      doc["results"].kind != JArray:
+    return @[]
+
+  var names = initHashSet[string]()
+  for item in doc["results"]:
+    let name = item["Name"].getStr
+    if name.len > 0: names.incl name
+
+  result = names.toSeq.sorted
+
 template withAur*(body: untyped): untyped =
   withCurlGlobal():
     body
+
+proc getAurProviderNamesInternal(name: string; useTimeout: bool):
+    (seq[string], Option[string]) =
+  withAur():
+    try:
+      withCurl(instance):
+        proc escape(s: string): string = instance.escape(s)
+        let url = aurProvidersUrl(name, escape)
+        (parseAurProviderNames(performString(url, useTimeout)), none(string))
+    except CurlError:
+      (@[], some(getCurrentException().msg))
+
+proc getAurProviderNames*(name: string; useTimeout, configColor: bool):
+    (seq[string], Option[string]) =
+  ## Looks up packages providing `name` in the AUR, with the same retry and
+  ## error reporting convention as exact RPC info lookups.
+  randomize()
+  var rval: (seq[string], Option[string])
+  for i in 0..2:
+    rval = getAurProviderNamesInternal(name, useTimeout)
+    if isNone(rval[1]):
+      break
+    printError(configColor, rval[1].unsafeGet)
+    sleep(rand(2000..3000))
+
+  rval
 
 proc obtainPkgBaseSrcInfo(base: string, useTimeout: bool): (string, Option[string]) =
   try:

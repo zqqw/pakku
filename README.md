@@ -23,6 +23,14 @@ fixes are welcome.
 - No PKGBUILD sourcing during builds. Version detection runs in a helper
   subprocess.
 
+Virtual AUR targets and missing AUR dependencies can be resolved through their
+providers. One provider is used silently; several are offered in a numbered
+menu. `--noconfirm` picks the first alphabetical provider, and `-Syu` skips the
+menu. Repository provider selection stays with pacman.
+
+A version-constrained explicit AUR target (for example `pkg=1.2`) is not
+rewritten to a provider; it keeps the existing not-found behavior.
+
 Pakku keeps most of the old habits:
 
 - Pacman-like user interface, options and configuration
@@ -45,7 +53,7 @@ helper support.
 | AUR comments | first page | all with `-cc` | ✗ | ✗ |
 | VCS rebuild on upgrade | ✓ packaging age; refs with `--devel` | ✓ | ✓ | ✗ |
 | AUR download-only | ✗ | ✗ | ✓ | source download with `-o` |
-| Provider prompt | ✗ | ✓ | ✓ | ✗ |
+| Provider prompt | ✓ AUR providers | ✓ | ✓ | ✗ |
 | sudoloop | ✗ | ✓ | ✓ | ✗ |
 | Arch news | ✗ | ✓ | ✓ | ✗ |
 | Strict config errors | **✓** | warns | partial | n/a |
@@ -60,8 +68,8 @@ helper support.
 - AUR comments stop at the first page.
 - Archive reuse is filename-based and silent unless `--rebuild` forces a fresh build.
 - Upstream tracking covers git sources only, and only refs that move (a new tag
-  on an unchanged ref is missed). No multi-provider prompt, download-only mode,
-  local PKGBUILD build, sudoloop or news integration.
+  on an unchanged ref is missed). No download-only mode, local PKGBUILD build,
+  sudoloop or news integration.
 - Search output is not column-aligned and descriptions are not truncated.
 - On non-Arch-based distributions, `-Sz` works for AUR packages only and `-Sn` does not work.
 
