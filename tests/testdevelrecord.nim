@@ -10,10 +10,12 @@ include ../src/feature/syncinstall
 
 let root = getTempDir() / "pakku-devel-record-test"
 
-proc fixtureConfig(cacheDir: string): Config =
-  Config(common: CommonConfig(arch: "x86_64"), userCacheInitial: cacheDir,
-    userCacheCurrent: cacheDir, tmpRootInitial: cacheDir,
-    tmpRootCurrent: cacheDir, color: false)
+func fixtureConfig(cacheDir: string): Config =
+  var config = Config(common: CommonConfig(arch: "x86_64"),
+    userCacheInitial: cacheDir, userCacheCurrent: cacheDir,
+    tmpRootInitial: cacheDir, tmpRootCurrent: cacheDir, color: false)
+  config.develSuffixes = @["git"]
+  config
 
 proc fixturePackage(name = "foo-git"; base = "foo-git"; lastModified = 100'i64):
     PackageInfo =
@@ -162,6 +164,41 @@ suite "recording a built devel base":
     check db["foo-git"].lastModified == 200
     check db["foo-git"].sources.len == 0
 
+  test "an ordinary zero-source record is dropped":
+    ## No suffix and no git ref: the entry cannot decide an upgrade, so a
+    ## later build removes it instead of refreshing a dead stamp.
+    let config = fixtureConfig(root)
+    var seeded: DevelStateData = initOrderedTable[string, DevelStateEntry]()
+    seeded["foo-bin"] = DevelStateEntry(lastModified: 100, sources: @[])
+    var stateBases = initHashSet[string]()
+    stateBases.incl "foo-bin"
+    var noPkgverBases = initHashSet[string]()
+    noPkgverBases.incl "foo-bin"
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin")
+    updateDevelStateFromBuild(config, @[@[info]], installOf("foo-bin"),
+      probe(initTable[string, seq[GitRefAnswer]](), noPkgverBases),
+      state(data = seeded, stateBases = stateBases))
+    check "foo-bin" notin loadDevelState(config.develDbFile).db
+
+  test "a tracked ordinary record advances the stamp on an inconclusive probe":
+    ## Missing `.SRCINFO`, a `pkgver()` false negative or an ignored source
+    ## must not erase refs that a previous build recorded.
+    let config = fixtureConfig(root)
+    var seeded: DevelStateData = initOrderedTable[string, DevelStateEntry]()
+    seeded["foo-bin"] = DevelStateEntry(lastModified: 100,
+      sources: @[SavedGitRef(source: source, commit: "aaaaaaaaaa")])
+    discard saveDevelState(config.develDbFile, seeded)
+    var noPkgverBases = initHashSet[string]()
+    noPkgverBases.incl "foo-bin"
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin", lastModified = 200)
+    updateDevelStateFromBuild(config, @[@[info]], installOf("foo-bin"),
+      probe(initTable[string, seq[GitRefAnswer]](), noPkgverBases),
+      state(data = seeded))
+    let db = loadDevelState(config.develDbFile).db
+    check db.hasKey("foo-bin")
+    check db["foo-bin"].sources == seeded["foo-bin"].sources
+    check db["foo-bin"].lastModified == 200
+
   test "a base whose refs cannot be read is still settled":
     ## `SudoExec` with an agent-only SSH key is the real case: the build runs as
     ## the user and succeeds, the lookup runs as root and fails. The stamp has to
@@ -251,6 +288,50 @@ suite "probing a base before the build":
     let db = loadDevelState(config.develDbFile).db
     check db["foo-git"].lastModified == 100
     check db["foo-git"].sources.len == 0
+
+  test "an ordinary package with no pkgver() is not enrolled":
+    let config = fixtureConfig(root)
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin")
+    discard fixtureRepo("foo-bin", "pkgver=1.0\n",
+      "pkgbase = foo-bin\n\tsource = https://example.org/foo-1.0.tar.gz\n")
+    let probed = probeDevelState(config, @[@[info]], state(checkGitRefs = true))
+    check probed.observedGitRefs.len == 0 and probed.noPkgverBases.len == 0
+    updateDevelStateFromBuild(config, @[@[info]], installOf("foo-bin"), probed, state())
+    check loadDevelState(config.develDbFile).db.len == 0
+
+  test "an ordinary package with pkgver() but no git source is not enrolled":
+    let config = fixtureConfig(root)
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin")
+    discard fixtureRepo("foo-bin", devPkgbuild,
+      "pkgbase = foo-bin\n\tsource = https://example.org/foo-1.0.tar.gz\n")
+    let probed = probeDevelState(config, @[@[info]], state(checkGitRefs = true))
+    check probed.observedGitRefs.len == 0 and probed.noPkgverBases.len == 0
+    updateDevelStateFromBuild(config, @[@[info]], installOf("foo-bin"), probed, state())
+    check loadDevelState(config.develDbFile).db.len == 0
+
+  test "an ordinary package with a git source is still enrolled":
+    ## A trackable upstream is evidence even when the name has no dev suffix.
+    let config = fixtureConfig(root)
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin")
+    discard fixtureRepo("foo-bin", devPkgbuild,
+      "pkgbase = foo-bin\n\tsource = git+https://example.org/foo.git\n")
+    let decided = {"foo-bin": @[GitRefAnswer(source: source,
+      commit: some("abcdef1234"))]}.toTable
+    let probed = probeDevelState(config, @[@[info]],
+      state(checkGitRefs = true, observedGitRefs = decided))
+    check probed.observedGitRefs == decided
+    updateDevelStateFromBuild(config, @[@[info]], installOf("foo-bin"), probed, state())
+    check loadDevelState(config.develDbFile).db.hasKey("foo-bin")
+
+  test "a recorded ordinary base is still probed with the check off":
+    let config = fixtureConfig(root)
+    let info = fixturePackage(name = "foo-bin", base = "foo-bin")
+    var stateBases = initHashSet[string]()
+    stateBases.incl "foo-bin"
+    discard fixtureRepo("foo-bin", "pkgver=1.0\n", "pkgbase = foo-bin\n")
+    let probed = probeDevelState(config, @[@[info]],
+      state(checkGitRefs = false, stateBases = stateBases))
+    check "foo-bin" in probed.noPkgverBases
 
   test "an ignored git source still advances the AUR info time":
     var config = fixtureConfig(root)

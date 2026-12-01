@@ -1,4 +1,4 @@
-import std/[options, tables, unittest]
+import std/[options, sets, tables, unittest]
 include ../src/feature/syncinstall
 
 ## The devel upgrade decision is packaging age, not version order: a devel
@@ -110,3 +110,47 @@ suite "devel upgrade decision":
       true, ledger(100, "ffffffff"), observedGitRefs)
     check needed
     check displayToken == some("rebuild")
+
+suite "devel candidate evidence":
+  let source = DevelGitSource(url: "https://example.org/a.git", branch: none(string))
+  var cfg = default(Config)
+  cfg.develSuffixes = @["git", "svn"]
+  var db = initOrderedTable[string, DevelStateEntry]()
+  db["foo-bin"] = DevelStateEntry(lastModified: 100, sources: @[])
+  db["tracked-bin"] = DevelStateEntry(lastModified: 100,
+    sources: @[SavedGitRef(source: source, commit: "abcdef")])
+  let trackedBases = savedRefBases(db)
+
+  test "only saved refs are tracked bases":
+    check "tracked-bin" in trackedBases
+    check "foo-bin" notin trackedBases
+
+  test "a suffix is enough without state":
+    check cfg.hasDevelEvidence("foo-git", "foo-git", trackedBases)
+
+  test "a zero-source record is not evidence for an ordinary name":
+    check not cfg.hasDevelEvidence("foo-bin", "foo-bin", trackedBases)
+
+  test "saved git sources are evidence for an ordinary name":
+    check cfg.hasDevelEvidence("tracked-bin", "tracked-bin", trackedBases)
+
+  test "an unrecorded ordinary name keeps the version rule":
+    check not cfg.hasDevelEvidence("foo-beta", "foo-beta", trackedBases)
+
+suite "devel probe evidence":
+  var cfg = default(Config)
+  cfg.develSuffixes = @["git"]
+  let source = DevelGitSource(url: "https://example.org/a.git", branch: none(string))
+
+  proc info(name: string): PackageInfo =
+    var pkg = default(PackageInfo)
+    pkg.rpc.name = name
+    pkg
+
+  test "a name, a record, or live refs justify a probe":
+    check needsDevelProbe(cfg, @[info("foo-git")], false, [])
+    check needsDevelProbe(cfg, @[info("foo-bin")], true, [])
+    check needsDevelProbe(cfg, @[info("foo-bin")], false, @[source])
+
+  test "pkgver alone does not probe an ordinary name":
+    check not needsDevelProbe(cfg, @[info("foo-bin")], false, [])

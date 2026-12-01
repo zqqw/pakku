@@ -219,6 +219,36 @@ func isGitName(name: string): bool =
   let index = name.rfind('-')
   index >= 0 and name[index + 1 .. ^1] == "git"
 
+func savedRefBases(db: DevelStateData): HashSet[string] =
+  ## Bases whose ledger entry carries at least one git ref: the only saved
+  ## state fact that makes a package a devel candidate.
+  for base, record in db:
+    if record.sources.len > 0:
+      result.incl base
+
+func develNamed(config: Config; name: string): bool =
+  ## Whether one package name carries a configured development suffix.
+  config.hasDevelSuffix(name)
+
+func develNamed(config: Config; pkgInfos: openArray[PackageInfo]): bool =
+  ## Whether any package of a base carries a configured development suffix.
+  pkgInfos.anyIt(config.hasDevelSuffix(it.rpc.name))
+
+func hasDevelEvidence(config: Config; name, base: string;
+    trackedBases: HashSet[string]): bool =
+  ## A saved base with no refs is a settlement stamp, not proof of a
+  ## development build. Treating that stamp as the devel signal would keep an
+  ## ordinary package off the version rule forever.
+  config.develNamed(name) or base in trackedBases
+
+func needsDevelProbe(config: Config; pkgInfos: openArray[PackageInfo];
+    recorded: bool; sources: openArray[DevelGitSource]): bool =
+  ## A build probes a base when it was recorded, carries a live git source,
+  ## or has a configured devel name. `pkgver()` alone does not enrol an
+  ## ordinary package.
+  recorded or sources.len > 0 or
+    config.develNamed(pkgInfos)
+
 func checkSatisfied(handle: ptr AlpmHandle; nodepsCount: int;
     reference: PackageReference): bool =
   for pkg in handle.local.packages:
@@ -1203,7 +1233,8 @@ proc probeDevelState(config: Config; basePackages: openArray[seq[PackageInfo]];
     if pkgInfos[0].rpc.repo != config.aurRepo:
       continue
     let base = pkgInfos[0].rpc.base
-    if not devel.checkGitRefs and base notin devel.stateBases:
+    let recorded = base in devel.stateBases
+    if not devel.checkGitRefs and not recorded:
       continue
     let dir = pkgbuildDir(config, pkgInfos[0])
     if not pkgbuildIntact(config, dir):
@@ -1212,13 +1243,16 @@ proc probeDevelState(config: Config; basePackages: openArray[seq[PackageInfo]];
     if pkgbuild.len == 0:
       continue # an unreadable clone proves nothing either way
     if not definesPkgver(pkgbuild):
-      result.noPkgverBases.incl base
+      if needsDevelProbe(config, pkgInfos, recorded, @[]):
+        result.noPkgverBases.incl base
       continue
     let sources = collect(newSeq):
       for source in gitSourceEntries(readIfPresent(dir & "/.SRCINFO"),
           config.common.arch):
         if not config.develSourceIgnored(source.url):
           source
+    if not needsDevelProbe(config, pkgInfos, recorded, sources):
+      continue
 
     let prior = devel.observedGitRefs.opt(base)
     if prior.isSome and prior.unsafeGet.describes(sources):
@@ -1253,35 +1287,57 @@ proc updateDevelStateFromBuild(config: Config; basePackages: openArray[seq[Packa
   ## Records what this run built and installed; `gitRefsToRecord` decides which
   ## bases that covers.
   ##
-  ## A base whose PKGBUILD no longer defines `pkgver()` is settled with no
-  ## sources and a fresh packaging stamp: the offer that sent us here cannot
-  ## repeat, nothing is claimed about any revision, and a later packaging change
-  ## enrols the base again. The test that decides this is a text scan, which
-  ## cannot see `eval` or a sourced definition, so the record degrades instead of
-  ## vanishing.
+  ## A devel-named base whose PKGBUILD no longer defines `pkgver()` is settled
+  ## with no sources and a fresh packaging stamp: the offer that sent us here
+  ## cannot repeat, nothing is claimed about any revision, and a later packaging
+  ## change enrols the base again. The test that decides this is a text scan,
+  ## which cannot see `eval` or a sourced definition, so that record degrades
+  ## instead of vanishing. An ordinary base with no refs loses its entry: with
+  ## no suffix and no git source it has no decision value.
+  assert devel.state != nil, "devel run state must carry saved state"
   var installedNames = initHashSet[string]()
   for target in artifacts.install:
     installedNames.incl target.name
   var settlements: seq[DevelStateUpdate]
+  var dropBases = initHashSet[string]()
   for pkgInfos in basePackages:
     requireNonEmpty(pkgInfos, "updateDevelStateFromBuild")
     if not pkgInfos.allIt(it.rpc.name in installedNames):
       continue
     let base = pkgInfos[0].rpc.base
+    let priorRecord = devel.state[].opt(base)
     for sources in gitRefsToRecord(probe, devel, base, installedNames):
-      for lastModified in pkgInfos[0].rpc.lastModified:
-        settlements.add DevelStateUpdate(base: base, name: pkgInfos[0].rpc.name,
-          lastModified: lastModified, sources: sources)
+      if sources.len == 0 and not config.develNamed(pkgInfos):
+        if priorRecord.isNone:
+          continue
+        let savedSources = priorRecord.unsafeGet.sources
+        if savedSources.len == 0:
+          dropBases.incl base
+        else:
+          # An inconclusive probe is not evidence that recorded refs moved.
+          # Keep them and advance the stamp, or the same offer repeats forever.
+          let preserved = savedSources.mapIt(GitRefAnswer(source: it.source,
+            commit: some(it.commit)))
+          for lastModified in pkgInfos[0].rpc.lastModified:
+            settlements.add DevelStateUpdate(base: base, name: pkgInfos[0].rpc.name,
+              lastModified: lastModified, sources: preserved)
+      else:
+        for lastModified in pkgInfos[0].rpc.lastModified:
+          settlements.add DevelStateUpdate(base: base, name: pkgInfos[0].rpc.name,
+            lastModified: lastModified, sources: sources)
 
-  if settlements.len == 0 and devel.aurListedBases.len == 0:
+  if settlements.len == 0 and dropBases.len == 0 and devel.aurListedBases.len == 0:
     return
 
-  assert devel.state != nil, "devel run state must carry saved state"
   if not devel.stateReadable:
     return
   let db = devel.state
 
   var changed = false
+  for base in dropBases:
+    if db[].hasKey(base):
+      db[].del(base)
+      changed = true
   if devel.aurListedBases.len > 0:
     let known = db[].len
     db[].dropUnlistedDevelEntries(devel.aurListedBases)
@@ -1576,7 +1632,7 @@ proc printAllWarnings(config: Config; installed: seq[Installed];
     pkgInfos, acceptedPkgInfos: seq[PackageInfo]; upToDateNeeded: seq[Installed];
     buildUpToDateNeeded: seq[(string, string)]; localIsNewerSeq: seq[LocalIsNewer];
     targetNamesSet: HashSet[string]; upgradeCount: int; noaur: bool;
-    develDb: DevelStateData) =
+    trackedBases: HashSet[string]) =
   ## Print orphan, up-to-date, downgrade, and ignore warnings.
   ## installedTable is passed in (already computed by the caller) to avoid rebuilding.
   let acceptedSet = acceptedPkgInfos.mapIt(it.rpc.name).toHashSet
@@ -1613,7 +1669,8 @@ proc printAllWarnings(config: Config; installed: seq[Installed];
           # moved, so the downgrade wording would be a guess.
           if vercmp(cstring(newVer), cstring(instVer)) < 0 and
               (config.develIgnored(pkgInfo.rpc.name) or
-                not (config.hasDevelSuffix(pkgInfo.rpc.name) or pkgInfo.rpc.base in develDb)):
+                not config.hasDevelEvidence(pkgInfo.rpc.name, pkgInfo.rpc.base,
+                  trackedBases)):
             printWarning(config.color,
               tra("%s: downgrading from version %s to version %s\n") %
               [pkgInfo.rpc.name, instVer, newVer])
@@ -1822,7 +1879,8 @@ proc printDevelStateTargets(config: Config; names: openArray[string];
 proc obtainAurPackageInfos(config: Config; rpcInfos: seq[RpcPackageInfo];
     rpcAurTargets: seq[FullPackageTarget]; installed: Table[string, Installed];
     printMode, noconfirm, needed: bool; upgradeCount: int;
-    checkGitRefs: bool; develDb: DevelStateData): AurPackageInfosRes =
+    checkGitRefs: bool; develDb: DevelStateData;
+    trackedBases: HashSet[string]): AurPackageInfosRes =
   let (upToDateNeeded, targetRpcInfos, targetRefs) = block:
     var skipped: seq[Installed]
     var infos: seq[RpcPackageInfo]
@@ -1844,7 +1902,7 @@ proc obtainAurPackageInfos(config: Config; rpcInfos: seq[RpcPackageInfo];
     if upgradeCount > 0:
       for i in rpcInfos:
         if not targetRefs.anyIt(it.isProvidedBy(i.toPackageReference, true)) and
-            (config.hasDevelSuffix(i.name) or i.base in develDb) and
+            config.hasDevelEvidence(i.name, i.base, trackedBases) and
             not config.develIgnored(i.name):
           candidates.add i
     checkDevelGitRefs(config, develDb, candidates, checkGitRefs, false)
@@ -1860,7 +1918,7 @@ proc obtainAurPackageInfos(config: Config; rpcInfos: seq[RpcPackageInfo];
           continue
         let checkRes = installed.checkNeeded(i.name, i.version, upgradeCount >= 2)
         let (newNeeded, localIsNewer, label) =
-          if (config.hasDevelSuffix(i.name) or i.base in develDb) and
+          if config.hasDevelEvidence(i.name, i.base, trackedBases) and
               not config.develIgnored(i.name):
             # Development packages are never judged by version.
             let (needed, develLabel) = develUpgradeNeeded(i, installed[i.name],
@@ -2044,14 +2102,14 @@ proc printDevelQueryUpgrades*(config: Config; quiet: bool): int =
       let loaded = loadDevelState(config.develDbFile)
       warnDevelStateLoad(config, config.develDbFile, loaded, quiet)
       loaded.db
+  let trackedBases = savedRefBases(develDb)
 
   var candidates: seq[RpcPackageInfo]
   var checkedBases = initHashSet[string]()
   for info in rpcInfos:
-    for record in develDb.opt(info.base):
-      if record.sources.len > 0 and not config.develIgnored(info.name) and
-          not checkedBases.containsOrIncl(info.base):
-        candidates.add info
+    if info.base in trackedBases and not config.develIgnored(info.name) and
+        not checkedBases.containsOrIncl(info.base):
+      candidates.add info
   let observedGitRefs = checkDevelGitRefs(config, develDb, candidates, true, quiet)
   let rpcTable = rpcInfos.mapIt((it.name, it)).toTable
   var rows: seq[tuple[name, version, token: string]]
@@ -2059,7 +2117,7 @@ proc printDevelQueryUpgrades*(config: Config; quiet: bool): int =
     if not inst.foreign:
       continue
     for info in rpcTable.opt(inst.name):
-      if not (config.hasDevelSuffix(info.name) or info.base in develDb) or
+      if not config.hasDevelEvidence(info.name, info.base, trackedBases) or
           config.develIgnored(info.name):
         continue
 
@@ -2177,6 +2235,7 @@ proc resolveBuildTargets(config: Config; syncTargets: seq[SyncPackageTarget];
       if readable and pruneDevel and develLive.len > 0:
         db.dropUnlistedDevelEntries(develLive)
     (db, readable)
+  let trackedBases = savedRefBases(develDb)
 
   let installedTable = installed.mapIt((it.name, it)).toTable
   let (rpcAurTargets, rpcInfos) = block:
@@ -2196,7 +2255,7 @@ proc resolveBuildTargets(config: Config; syncTargets: seq[SyncPackageTarget];
     (aurTargets, infos)
 
   let aur = obtainAurPackageInfos(config, rpcInfos, rpcAurTargets, installedTable,
-    printMode, noconfirm, needed, upgradeCount, checkDevel, develDb)
+    printMode, noconfirm, needed, upgradeCount, checkDevel, develDb, trackedBases)
   for e in aur.errors: printError(config.color, e)
 
   let upToDateNeededTable: Table[string, PackageReference] = aur.upToDateNeeded
@@ -2249,7 +2308,8 @@ proc resolveBuildTargets(config: Config; syncTargets: seq[SyncPackageTarget];
   if not printMode:
     printAllWarnings(config, installed, installedTable, rpcInfos,
       pkgInfos, acceptedPkgInfos, aur.upToDateNeeded, pacman.upToDateNeeded,
-      aur.localIsNewerSeq, targetNamesSet, upgradeCount, noaur, develDb)
+      aur.localIsNewerSeq, targetNamesSet, upgradeCount, noaur,
+      trackedBases)
 
   BuildTargetsRes(
     installed: installed,
