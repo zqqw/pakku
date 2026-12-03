@@ -213,6 +213,7 @@ proc handleHelp(operation: OperationType) =
         printHelp(%%%"build", none(string), tr"build targets from source")
         printHelp(%%%"keyserver", some("name"), tr"use name as keyserver to receive keys from")
         printHelp(%%%"noaur", none(string), tr"disable all AUR operations")
+        printHelp(%%%"rebuild", none(string), tr"rebuild AUR packages from source")
         printHelp(%%%"devel", none(string),
           tr"check development packages for upstream changes")
         printHelp(%%%"nodevel", none(string),

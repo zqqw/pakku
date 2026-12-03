@@ -66,6 +66,10 @@ Sync Options (apply to '-S')[[SO]]
 	from pakku.conf. It is the counterpart of +\--devel+ and is stripped
 	before pacman runs.
 
+*\--rebuild*::
+	Ignore existing AUR archives for this run and build every AUR base from
+	sources. Repository packages are unaffected. Existing archives are not
+	removed; normal cleanup and +PreserveBuilt+ rules still apply.
 
 *\--keyserver* <name>::
 	Use name as keyserver to receive keys from.

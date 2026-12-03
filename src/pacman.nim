@@ -154,6 +154,7 @@ const
     $o("noaur") + g(syncInstall),
     $o("devel") + g(syncInstall),
     $o("nodevel") + g(syncInstall),
+    $o("rebuild") + g(syncInstall),
     $o("z", "source") + g()
   ]
 
@@ -183,6 +184,7 @@ const
   syncConflictingOptions*: seq[ConflictingOptions] = @[
     ("asdeps", @["asexplicit"]),
     ("build", @["clean", "groups", "info", "list", "search", "sysupgrade", "downloadonly"]),
+    ("rebuild", @["clean", "groups", "info", "list", "search"]),
     ("keyserver", @["clean", "groups", "info", "list", "search"]),
     ("source", @["clean", "groups", "info", "list", "search", "sysupgrade", "downloadonly",
       "build", "keyserver", "noaur"])
