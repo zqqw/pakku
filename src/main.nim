@@ -265,18 +265,19 @@ let init = withErrorHandler(none(bool),
       .deduplicate)
 
     operation = getOperation(parsedArgs)
+
+  if operation != OperationType.invalid:
+    if parsedArgs.check(%%%"help"):
+      handleHelp(operation)
+      raise haltError(0)
+    elif parsedArgs.check((some("V"), "version")):
+      raise haltError(handleVersion())
+
+  let
     pacmanConfig = obtainPacmanConfig(parsedArgs)
     config = obtainConfig(pacmanConfig)
 
-  if operation != OperationType.invalid and
-    parsedArgs.check(%%%"help"):
-    handleHelp(operation)
-    raise haltError(0)
-  elif operation != OperationType.invalid and
-    parsedArgs.check((some("V"), "version")):
-    let code = handleVersion()
-    raise haltError(code)
-  elif parsedArgs.check(%%%"sysroot") and currentUser.uid != 0:
+  if parsedArgs.check(%%%"sysroot") and currentUser.uid != 0:
     let code = execSudo(config.sudoCommand, parsedArgs)
     raise haltError(code)
   else:
