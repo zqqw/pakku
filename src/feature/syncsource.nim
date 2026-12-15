@@ -176,9 +176,10 @@ proc handleSyncSource*(args: seq[Argument], config: Config): int =
         for e in errors: printError(config.color, e)
         findSyncTargets(handle, dbs, targets, config.aurRepo, false, false, false)
 
-      let (rpcInfos, aerrors) = getRpcPackageInfos(checkAurNames,
-        config.aurRepo, config.common.downloadTimeout, config.color)
-      for e in aerrors: printError(config.color, e)
+      let rpc = getRpcPackageInfos(checkAurNames, config.aurRepo,
+        config.common.downloadTimeout)
+      for e in rpc.error: printError(config.color, e)
+      let rpcInfos = rpc.value
 
       let notFoundTargets = filterNotFoundSyncTargets(syncTargets,
         rpcInfos, initTable[string, PackageReference](), config.aurRepo)
