@@ -110,9 +110,7 @@ static:
         {x}
   for os in osSet:
     for repo in repoSet:
-      let osValue = os
-      let repoValue = repo
-      if packageRepos.filter(pr => osValue in pr.os and repoValue in pr.repo).len >= 2:
+      if packageRepos.filterIt(os in it.os and repo in it.repo).len >= 2:
         raise newException(CatchableError,
           "only single matching repo available: " & os & ":" & repo)
 
