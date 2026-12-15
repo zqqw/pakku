@@ -13,8 +13,7 @@ import
   ./package,
   ./utils,
   ./wrapper/curl,
-  ./aurcomments,
-  ./format
+  ./aurcomments
 
 export aurcomments.AurComment
 
@@ -47,59 +46,69 @@ proc parseRpcPackageInfo(obj: JsonNode, repo: string): Option[RpcPackageInfo] =
   else:
     none(RpcPackageInfo)
 
-proc aurProvidersUrl*(name: string; escape: proc (s: string): string): string =
-  ## Builds the AUR RPC provider-search URL. Escaping is injected so the URL
-  ## shape can be checked without a curl handle or a network call.
-  aurUrl & "rpc/?v=5&type=search&by=provides&arg=" & escape(name)
+type
+  RpcResult*[T] = object
+    value*: T
+    error*: Option[string]
 
-proc parseAurProviderNames*(response: string): seq[string] =
-  ## Returns distinct provider names, sorted so menus and --noconfirm picks
-  ## do not depend on server result order.
+proc aurProviderSearchUrl*(escapedName: string): string =
+  ## Returns the provider-search URL for an already escaped package name.
+  aurUrl & "rpc/?v=5&type=search&by=provides&arg=" & escapedName
+
+proc parseAurProviderNames*(response: string): Option[seq[string]] =
+  ## Returns sorted distinct provider names from a search response. A malformed
+  ## or error response is rejected rather than treated as an empty candidate set.
+  ## AUR search results do not carry provides metadata.
   let doc = try:
     parseJson(response)
   except JsonParsingError:
-    return @[]
+    return none(seq[string])
 
   if doc.kind != JObject or not doc.hasKey("results") or
       doc["results"].kind != JArray:
-    return @[]
+    return none(seq[string])
 
-  var names = initHashSet[string]()
+  var names = HashSet[string]()
   for item in doc["results"]:
-    let name = item["Name"].getStr
-    if name.len > 0: names.incl name
+    if item.kind == JObject and item.hasKey("Name") and item["Name"].kind == JString:
+      let name = item["Name"].getStr
+      if name.len > 0: names.incl name
 
-  result = names.toSeq.sorted
+  some(names.toSeq.sorted)
 
 template withAur*(body: untyped): untyped =
   withCurlGlobal():
     body
 
-proc getAurProviderNamesInternal(name: string; useTimeout: bool):
-    (seq[string], Option[string]) =
+proc retryRpc[T](fetch: proc (): RpcResult[T]): RpcResult[T] =
+  ## Retries `fetch` up to three times and returns the last result. Callers
+  ## report the final error.
+  randomize()
+  result = RpcResult[T]()
+  for i in 0..2:
+    result = fetch()
+    if result.error.isNone: return result
+    if i < 2: sleep(rand(2000..3000))
+
+proc getAurProvidersInternal(name: string; useTimeout: bool):
+    RpcResult[seq[string]] =
   withAur():
     try:
       withCurl(instance):
-        proc escape(s: string): string = instance.escape(s)
-        let url = aurProvidersUrl(name, escape)
-        (parseAurProviderNames(performString(url, useTimeout)), none(string))
+        let url = aurProviderSearchUrl(instance.escape(name))
+        let parsed = parseAurProviderNames(performString(url, useTimeout))
+        if parsed.isSome:
+          RpcResult[seq[string]](value: parsed.unsafeGet)
+        else:
+          RpcResult[seq[string]](error: some(tr"failed to parse server response"))
     except CurlError:
-      (@[], some(getCurrentException().msg))
+      RpcResult[seq[string]](error: some(getCurrentException().msg))
 
-proc getAurProviderNames*(name: string; useTimeout, configColor: bool):
-    (seq[string], Option[string]) =
-  ## Looks up packages providing `name` in the AUR, with the same retry and
-  ## error reporting convention as exact RPC info lookups.
-  randomize()
-  var rval: (seq[string], Option[string])
-  for i in 0..2:
-    rval = getAurProviderNamesInternal(name, useTimeout)
-    if isNone(rval[1]):
-      break
-    printError(configColor, rval[1].unsafeGet)
-    sleep(rand(2000..3000))
-
-  rval
+proc getAurProviders*(name: string; useTimeout: bool): RpcResult[seq[string]] =
+  ## Looks up packages that provide `name`. A failed request is retried like an
+  ## exact RPC info lookup.
+  retryRpc(proc (): RpcResult[seq[string]] =
+    getAurProvidersInternal(name, useTimeout))
 
 proc obtainPkgBaseSrcInfo(base: string, useTimeout: bool): (string, Option[string]) =
   try:
@@ -112,10 +121,10 @@ proc obtainPkgBaseSrcInfo(base: string, useTimeout: bool): (string, Option[strin
     ("", some(getCurrentException().msg))
 
 proc getRpcPackageInfosInternal(pkgs: seq[string], repo: string, useTimeout: bool):
-  (seq[RpcPackageInfo], Option[string]) =
+    RpcResult[seq[RpcPackageInfo]] =
   let dpkgs = pkgs.deduplicate
   if dpkgs.len == 0:
-    (@[], none(string))
+    RpcResult[seq[RpcPackageInfo]](value: @[])
   else:
     const maxCount = 100
     let distributed = dpkgs.distribute((dpkgs.len + maxCount - 1) /% maxCount)
@@ -131,44 +140,37 @@ proc getRpcPackageInfosInternal(pkgs: seq[string], repo: string, useTimeout: boo
         let table = collect(initTable):
           for z in responses:
             for y in parseJson(z)["results"]:
-              for x in parseRpcPackageInfo(y,repo):
-                {x.name:x}
-        ((block:collect(newSeq):
+              for x in parseRpcPackageInfo(y, repo):
+                {x.name: x}
+        let infos = collect(newSeq):
           for p in pkgs:
             for x in table.opt(p):
               x
-        ),none(string))
+        RpcResult[seq[RpcPackageInfo]](value: infos)
       except CurlError:
-        (@[], some(getCurrentException().msg))
+        RpcResult[seq[RpcPackageInfo]](error: some(getCurrentException().msg))
       except JsonParsingError:
-        (@[], some(tr"failed to parse server response"))
+        RpcResult[seq[RpcPackageInfo]](error: some(tr"failed to parse server response"))
       except CatchableError:
-        (@[], some(getCurrentException().msg))
+        RpcResult[seq[RpcPackageInfo]](error: some(getCurrentException().msg))
 
-proc getRpcPackageInfos*(pkgs: seq[string], repo: string, useTimeout: bool, configColor: bool):
-  (seq[RpcPackageInfo], Option[string]) =
-  randomize()
-  var rval: (seq[RpcPackageInfo], Option[string])
-  for i in 0..2:
-    rval = getRpcPackageInfosInternal(pkgs, repo, useTimeout)
-    if isNone(rval[1]):
-      break
-    printError(configColor, rval[1].unsafeGet)
-    sleep(rand(2000..3000))
+proc getRpcPackageInfos*(pkgs: seq[string], repo: string, useTimeout: bool):
+    RpcResult[seq[RpcPackageInfo]] =
+  retryRpc(proc (): RpcResult[seq[RpcPackageInfo]] =
+    getRpcPackageInfosInternal(pkgs, repo, useTimeout))
 
-  return (rval)
-
-proc getAurPackageInfos*(pkgs: seq[string], repo: string, arch: string, useTimeout: bool, configColor: bool):
+proc getAurPackageInfos*(pkgs: seq[string], repo: string, arch: string, useTimeout: bool):
   (seq[PackageInfo], seq[PackageInfo], seq[string]) =
   if pkgs.len == 0:
     (@[], @[], @[])
   else:
     withAur():
-      let (rpcInfos, error) = getRpcPackageInfos(pkgs, repo, useTimeout, configColor)
+      let rpc = getRpcPackageInfos(pkgs, repo, useTimeout)
 
-      if error.isSome:
-        (@[], @[], @[error.unsafeGet])
+      if rpc.error.isSome:
+        (@[], @[], @[rpc.error.unsafeGet])
       else:
+        let rpcInfos = rpc.value
         type
           ParseResult = tuple[
             infos: seq[PackageInfo],

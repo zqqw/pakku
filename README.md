@@ -22,14 +22,7 @@ fixes are welcome.
 - Removing make dependencies after building
 - No PKGBUILD sourcing during builds. Version detection runs in a helper
   subprocess.
-
-Virtual AUR targets and missing AUR dependencies can be resolved through their
-providers. One provider is used silently; several are offered in a numbered
-menu. `--noconfirm` picks the first alphabetical provider, and `-Syu` skips the
-menu. Repository provider selection stays with pacman.
-
-A version-constrained explicit AUR target (for example `pkg=1.2`) is not
-rewritten to a provider; it keeps the existing not-found behavior.
+- Provider resolution for virtual AUR targets and missing dependencies
 
 Pakku keeps most of the old habits:
 
@@ -119,6 +112,13 @@ pakku -S --build linux linux-headers
 pakku -Qdttt                     # all dependency islands
 ```
 
+## AUR providers
+
+When an explicit AUR target or missing dependency has no exact package, pakku
+can resolve it through an AUR package that provides it. Several matches show a
+numbered menu; `--noconfirm` takes the first alphabetical provider and `-Syu`
+skips the menu. Version-constrained explicit targets such as `pkg=1.2` are
+never rewritten.
 
 ## Some tips
 
