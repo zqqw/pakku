@@ -39,7 +39,7 @@ helper support.
 | Binary size[^₁] | **0.96 MiB** | 7.53 MiB | 11.30 MiB | n/a |
 | Fetched libs[^₂] | **none** | 308 crates | 27 modules | PKGBUILD sources |
 | Review before build | ✓ | ✓ | ✓ | manual |
-| Skips rebuild when archive exists | ✓ exact match, never for tracked devel | ✓ `needs_build` | ✓ `ReBuild=no` | manual |
+| Skips rebuild when archive exists | ✓ exact match; never for tracked devel; `--rebuild` forces one | ✓ `needs_build` | ✓ `ReBuild=no` | manual |
 | Artifact policy | **✓ output, copy, cleanup** | partial | partial | manual |
 | Removes make deps | ✓ | ✓ | ✓ | manual (`-r`) |
 | AUR comments | first page | all with `-cc` | ✗ | ✗ |
@@ -58,7 +58,7 @@ helper support.
 ## Gaps
 
 - AUR comments stop at the first page.
-- Archive reuse is filename-based and silent. There is no `--rebuild` switch.
+- Archive reuse is filename-based and silent unless `--rebuild` forces a fresh build.
 - Upstream tracking covers git sources only, and only refs that move (a new tag
   on an unchanged ref is missed). No multi-provider prompt, download-only mode,
   local PKGBUILD build, sudoloop or news integration.
@@ -184,6 +184,10 @@ During a run:
 3. After you confirm, pakku copies the archives to the copy destination, runs
    pacman, then applies `CleanupAfterInstall`. Destination archives are never
    removed.
+
+`--rebuild` skips the reuse lookup for one run and builds every AUR base from
+sources; repository packages are unaffected. Existing archives are not removed
+or moved, and cleanup and `PreserveBuilt` rules still apply.
 
 ## Building pakku
 

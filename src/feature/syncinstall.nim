@@ -1361,7 +1361,8 @@ proc updateDevelStateFromBuild(config: Config; basePackages: openArray[seq[Packa
 
 proc buildAllBases(config: Config; commonArgs: seq[Argument];
     basePackages: seq[seq[PackageInfo]]; skipDeps, noconfirm: bool;
-    savedTo: string; target: PreserveTarget; rebuildDevelBases: HashSet[string]): BuildBasesRes =
+    savedTo: string; target: PreserveTarget; rebuildDevelBases: HashSet[string];
+    rebuild: bool): BuildBasesRes =
   ## Build or skip each base in dependency order. On build failure, chmods the
   ## pkg directory and returns early. `rebuildDevelBases` lists development bases: their
   ## archive name matches the static AUR version, which says nothing about the
@@ -1371,8 +1372,10 @@ proc buildAllBases(config: Config; commonArgs: seq[Argument];
   for index in 0 ..< basePackages.len:
     requireNonEmpty(basePackages[index], "buildAllBases")
     let baseName = basePackages[index][0].rpc.base
+    let isAurBase = basePackages[index][0].rpc.repo == config.aurRepo
     let isTrunkPath = basePackages[index][0].rpc.gitUrl.isValidPackagesUrl()
-    let reusable = if baseName in rebuildDevelBases: @[]
+    let reusable =
+      if (rebuild and isAurBase) or baseName in rebuildDevelBases: @[]
       else: findReusableArtifacts(config, basePackages[index], savedTo, target)
     if reusable.len > 0:
       results.add BuildResult(artifacts: reusable)
@@ -1451,7 +1454,7 @@ proc tagBuiltBases(config: Config; basePackages: openArray[seq[PackageInfo]];
 proc installGroupFromSources(config: Config; commonArgs: seq[Argument];
     basePackages: seq[seq[PackageInfo]]; explicits: HashSet[string];
     skipDeps, noconfirm: bool; target: PreserveTarget;
-    devel: DevelRunState): InstallGroupRes =
+    devel: DevelRunState; rebuild: bool): InstallGroupRes =
   ## Builds a dependency-ordered group of source packages, chooses which archives
   ## to install, invokes the privileged install helper, and cleans or preserves
   ## the build artifacts according to the install outcome.
@@ -1467,7 +1470,7 @@ proc installGroupFromSources(config: Config; commonArgs: seq[Argument];
   # reused archive is never stamped, which would leave the offer standing.
   let rebuildDevelBases = devel.stateBases + probe.observedGitRefBases()
   let build = buildAllBases(config, commonArgs, basePackages, skipDeps,
-    noconfirm, savedTo, target, rebuildDevelBases)
+    noconfirm, savedTo, target, rebuildDevelBases, rebuild)
   let artifacts = prepareArtifacts(build.results, basePackages)
   assert build.results.len + build.skipped <= basePackages.len
   assert build.code == 0 or build.results.len + build.skipped < basePackages.len,
@@ -2334,7 +2337,7 @@ func assumeInstalled(args: openArray[Argument]): seq[PackageReference] =
 proc handleInstall(args: seq[Argument]; config: Config;
     syncTargets: seq[SyncPackageTarget]; fullTargets: seq[FullPackageTarget];
     upgradeCount, nodepsCount: int; wrapUpgrade, noconfirm, needed, build,
-    noaur, checkDevel: bool): int =
+    noaur, checkDevel, rebuild: bool): int =
   let pacmanTargets = fullTargets.filterIt(not it.isAurTargetFull(config.aurRepo))
   let workDirectPacmanTargets = if build: @[] else: pacmanTargets.mapIt($it.sync.target)
 
@@ -2459,7 +2462,7 @@ proc handleInstall(args: seq[Argument]; config: Config;
   for index in 0 ..< basePackages.len:
     let installResult = installGroupFromSources(config, commonArgs,
       basePackages[index], explicits, skipDeps, noconfirm, preserve,
-      resolved.devel)
+      resolved.devel, rebuild)
     if installResult.code != 0:
       code = installResult.code
       lastIndex = index
@@ -2601,6 +2604,7 @@ proc handleSyncInstall*(args: seq[Argument]; config: Config): int =
   let needed = args.check(%%%"needed")
   let noaur = args.check(%%%"noaur")
   let build = args.check(%%%"build")
+  let rebuild = args.check(%%%"rebuild")
   let noconfirm = args.noconfirm
   let checkDevel =
     if args.check(%%%"nodevel"): false
@@ -2622,4 +2626,4 @@ proc handleSyncInstall*(args: seq[Argument]; config: Config): int =
     else:
       handleInstall(pacmanArgs, config, syncTargets, fullTargets,
         upgradeCount, nodepsCount, wrapUpgrade, noconfirm, needed, build, noaur,
-        checkDevel)
+        checkDevel, rebuild)
